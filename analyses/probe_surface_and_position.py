@@ -37,6 +37,15 @@
 #   heldout   the held-out layer check at marker+0 (residual at every layer;
 #             choose the layer on half the problems by matched accuracy,
 #             evaluate on the other half with 100 paired draws; both ways)
+#   rep0      (ARR plan section 4) the repetition control of the robustness
+#             checks (1c: arm ~ probe score + repetition, out-of-fold scores,
+#             cluster bootstrap by problem; and the repetition-matched pairs,
+#             caliper rule from the Qwen-7B analysis) with features at marker+0,
+#             on the events of the marker+0 table
+#   nomidword (ARR plan section 4) the marker+0 and marker-1 tables without
+#             events whose marker is not at a word boundary (character before
+#             or after the marker is a letter or digit); point estimates from
+#             100 paired draws, beside the table's, to three decimals
 #
 # RUNNING IN PARALLEL. Results go to one file per model:
 #   hand_labeling_export/probe_surface_position/{model}.json (+ _draws.json,
@@ -52,7 +61,9 @@ import numpy as np
 
 MODELS  = ["DeepSeek-R1-Distill-Llama-8B", "DeepSeek-R1-Distill-Qwen-1.5B",
            "DeepSeek-R1-Distill-Qwen-7B", "DeepSeek-R1-Distill-Qwen-14B"]
-PARTS   = ["check", "surface", "matched", "initial", "table", "heldout"]
+PARTS   = ["check", "surface", "matched", "initial", "table", "heldout", "rep0", "nomidword",
+           "lead", "transfer", "geometry",     # EXPLORATORY, docs/EXPLORATORY_2026-11-27_*.md
+           "state"]                            # EXPLORATORY, docs/EXPLORATORY_2026-11-28_probe_state.md
 CENTER  = 30
 SEED    = 42                 # the probe table's seed (paired draw d: SEED + 10000 + d; bootstrap b: SEED + b)
 MAX_ITER = 2000
@@ -62,8 +73,19 @@ N_BOOT  = 2000               # the probe table's bootstrap size (notebook 06)
 N_DRAWS_LAYER = 10           # per layer, for the held-out profile and layer choice (as in the robustness checks)
 SPLIT_SEED = 20261031        # held-out problem split (as in the robustness checks)
 MATCH_SEED = 20261106        # which events are kept when a (token, preceding type) cell has more of one arm
+N_DRAWS_JOINT = 10          # rep0: balanced draws for the joint model (as in the robustness checks, 1c)
+N_BOOT_JOINT  = 2000        # rep0: cluster bootstrap by problem (as 1c)
 N_JOBS  = int(os.environ.get("PROBE_N_JOBS", 0)) or max(1, os.cpu_count() or 1)
 SENTENCE_INITIAL = ("paragraph break", "line break", "sentence end (. ? !)")
+# EXPLORATORY 2026-11-27 (docs/EXPLORATORY_2026-11-27_probe_timing_transfer_geometry.md)
+LEAD_OFFSETS = list(range(-25, 1))
+N_DRAWS_LEAD = 20
+LEAD_BOOT_OFFSETS = (-20, -10, -5)
+N_BOOT_LEAD = 500
+N_DRAWS_TRANSFER = 100
+N_DRAWS_GEOM = 20
+PCA_KS = (1, 2, 5, 10, 20)
+EXPL_SEED = 20261127
 
 DATA_ROOT = Path(os.environ.get("REVISION_DATA_ROOT", "/content/gdrive/MyDrive/llm_planning_study"))
 if not DATA_ROOT.exists():
@@ -248,6 +270,63 @@ def source_row(arm, model, pid, idx):
     rows = labels_rows(model, pid) if arm == "revision" else rejects_rows(model).get(str(pid), [])
     return rows[idx] if idx < len(rows) else None
 
+_TOK = re.compile(r"[a-z0-9]+")
+def toks(s): return set(_TOK.findall(s.lower()))
+def max_jaccard(before, after):
+    bs = [toks(s) for s in before]; as_ = [toks(s) for s in after]
+    best = 0.0
+    for b in bs:
+        if not b: continue
+        for a in as_:
+            if not a: continue
+            i = len(b & a)
+            if i:
+                j = i / len(b | a)
+                if j > best: best = j
+    return float(best)
+_SENT = re.compile(r'(?<=[.!?])\s+')
+def split_sentences(t): return [s for s in _SENT.split(t) if s.strip()]
+def take_by_budget(sents, budget, from_end):
+    out, used = [], 0
+    for s in (reversed(sents) if from_end else sents):
+        if used + len(s) > budget and out: break
+        out.append(s); used += len(s)
+    return list(reversed(out)) if from_end else out
+def extract_window(fr, cs, ce, BB=900, BA=700, RB=2500, RA=1200, NB=6, NA=6):
+    rs = max(0, cs - RB); re_ = min(len(fr), ce + RA)
+    w = fr[rs:re_]
+    ls, le = cs - rs, ce - rs
+    if not (0 <= ls <= le <= len(w)): return None, None
+    bef = take_by_budget(split_sentences(w[:ls]), BB, True)
+    aft = take_by_budget(split_sentences(w[le:]), BA, False)
+    if aft and not re.search(r'[.!?]\s*$', aft[-1]): aft = aft[:-1]
+    bef, aft = bef[-NB:], aft[:NA]
+    if not bef or not aft: return None, None
+    return bef, aft
+def rep_at(txt, cs, ce, marker):
+    if not txt or cs is None: return None
+    cs = int(cs)
+    if not (0 <= cs < len(txt)): return None
+    mk = clean_lp(str(marker or "")).strip()
+    if mk and txt[cs:cs + len(mk)].lower() != mk.lower(): return None
+    if ce is None: ce = cs + max(len(mk), 1)
+    b, a = extract_window(txt, cs, int(ce))
+    return None if b is None else max_jaccard(b, a)
+def analysis_text(tr):
+    th = clean_lp((tr or {}).get("think_content") or "")
+    cl = clean_lp((tr or {}).get("response_clean") or "")
+    return th if th.strip() else cl
+def repetition_of(arm, model, pid, row):
+    """Repetition (max Jaccard), the robustness checks' B1/B2 code."""
+    e = source_row(arm, model, pid, row); tr = trace(model, pid)
+    if e is None or tr is None: return None
+    mk = str(e.get("marker_phrase") or e.get("matched_text") or "")
+    full = clean_lp(tr.get("full_response") or ""); an = extractor_text(tr)
+    for txt in ((full, an) if arm == "revision" else (an, full)):
+        r = rep_at(txt, e.get("char_start"), e.get("char_end"), mk)
+        if r is not None: return r
+    return None
+
 def preceding_type(text, cs):
     """What comes right before the marker, ignoring spaces and tabs."""
     m = text[:cs].rstrip(" \t")
@@ -321,6 +400,8 @@ def build_events(model, tok, rev_dir, fil_dir):
                     "first_tok_extra_text": full_s[offs[t][0]:pos] if offs[t][0] < pos else "",
                     "n_marker_tokens": int(sum(1 for (a, b) in offs if b > a and a < end and b > pos)),
                     "preceding_type": preceding_type(text, int(cs)),
+                    "word_boundary": (not (int(cs) > 0 and text[int(cs) - 1].isalnum())
+                                      and not (int(cs) + len(mk) < len(text) and text[int(cs) + len(mk)].isalnum())),
                     "preceding_char": repr(text[:int(cs)].rstrip(" \t")[-1:]) if text[:int(cs)].rstrip(" \t") else "''",
                 })
                 stats[f"{arm}: located"] += 1
@@ -350,7 +431,7 @@ def load_npz_key(path, key):
     raise RuntimeError(f"could not read {path} after 5 tries")
 
 def build_cache(model, L, rev_dir, fil_dir, tok):
-    cp = CACHE / f"{model}.pkl"
+    cp = CACHE / f"{model}_v2.pkl"     # v2: events carry word_boundary
     C = pickle.load(open(cp, "rb")) if cp.exists() else None
     if C is None:
         t0 = time.time()
@@ -401,11 +482,15 @@ for model in MODELS:
         if draws is not None: DRW.setdefault(part, {})[key] = draws
         save(RES, OUT); save(DRW, DRW_P)
     def have(part, key): return key in RES.get(part, {})
-    EXPECT = {"check": ["stored_centre"], "surface": ["summary"],
+    EXPECT = {"check": ["stored_centre"], "surface": ["summary"], "rep0": ["joint"],
+              "nomidword": ["marker+0", "marker-1"],
               "matched": ["stored_centre", "marker-1", "marker+0"],
               "initial": ["stored_centre", "marker-1", "marker+0"],
               "table": ["marker+0", "marker-1"],
-              "heldout": ["profile_marker+0", "select_on_A_evaluate_on_B", "select_on_B_evaluate_on_A"]}
+              "heldout": ["profile_marker+0", "select_on_A_evaluate_on_B", "select_on_B_evaluate_on_A"],
+              "lead": ["profile", "bootstrap"], "transfer": ["difficulty", "subject"],
+              "geometry": ["pca_k", "mean_difference", "direction_stability"],
+              "state": ["marker-25", "marker+0"]}
     todo = [(pt, k) for pt in PARTS for k in EXPECT[pt] if not have(pt, k)]
     hdr(f"{model}   layer {L}   windows: {rev_dir.parent.name}, {fil_dir.parent.name}")
     if not todo:
@@ -582,6 +667,362 @@ for model in MODELS:
             put("heldout", key, s, dr)
             print(f"  held-out at marker+0: choose on {a} -> layer {best} (table: {L}); on {b}: {fmt(s)}  "
                   f"[{time.time()-t0:.0f}s]", flush=True)
+    # ---- rep0: repetition control at marker+0 (ARR plan 4) ---------------------
+    if "rep0" in PARTS and not have("rep0", "joint"):
+        from sklearn.metrics import roc_auc_score
+        from scipy.stats import mannwhitneyu
+        t0 = time.time()
+        ir = [e for e in R_ if ok_at(e, "marker+0")]; if_ = [e for e in F_ if ok_at(e, "marker+0")]
+        rr = [repetition_of("revision", model, e["pid"], e["row"]) for e in ir]
+        rf = [repetition_of("filler", model, e["pid"], e["row"]) for e in if_]
+        ir2 = [e for e, v in zip(ir, rr) if v is not None]; if2 = [e for e, v in zip(if_, rf) if v is not None]
+        Rr = np.array([v for v in rr if v is not None]); Rf = np.array([v for v in rf if v is not None])
+        Xr, Xf = feats(ir2, "marker+0"), feats(if2, "marker+0")
+        Pr = [e["pid"] for e in ir2]; Pf = [e["pid"] for e in if2]
+        def oof(XA, XB, gA, gB, seed):
+            n = min(len(XA), len(XB)); rng = np.random.RandomState(seed)
+            ia = rng.choice(len(XA), n, False); ib = rng.choice(len(XB), n, False)
+            X = np.nan_to_num(np.vstack([XA[ia], XB[ib]]).astype(np.float32))
+            y = np.array([1]*n + [0]*n); g = np.concatenate([gA[ia], gB[ib]])
+            sc = np.full(len(y), np.nan); pipe = make_pipe(len(y), seed, X.shape[1])
+            for tr_, te_ in StratifiedGroupKFold(5, shuffle=True, random_state=seed).split(X, y, groups=g):
+                pipe.fit(X[tr_], y[tr_]); sc[te_] = pipe.predict_proba(X[te_])[:, 1]
+            return ia, ib, y, sc
+        def ls_fit(Y, X):
+            b, *_ = np.linalg.lstsq(X, Y, rcond=None); return b
+        def cluster_boot(Y, X, groups, nb=N_BOOT_JOINT, seed=8080):
+            beta = ls_fit(Y, X); rng = np.random.RandomState(seed); gi = defaultdict(list)
+            for i, g in enumerate(groups): gi[g].append(i)
+            arrs = [np.array(v) for v in gi.values()]; G = len(arrs)
+            D = np.empty((nb, X.shape[1]))
+            for k in range(nb):
+                idx = np.concatenate([arrs[j] for j in rng.randint(0, G, G)])
+                D[k] = ls_fit(Y[idx], X[idx])
+            return beta, D, G
+        def ci_p(col):
+            lo, hi = np.percentile(col, [2.5, 97.5]); p = 2 * min((col <= 0).mean(), (col >= 0).mean())
+            return float(lo), float(hi), float(min(1.0, max(p, 1.0 / len(col))))
+        joint = []
+        for d in range(N_DRAWS_JOINT):
+            seed = SEED + 10_000 + d
+            ia, ib, y, sc = oof(Xr, Xf, np.arange(len(Xr)), np.arange(len(Xf)) + 10**7, seed)
+            repv = np.concatenate([Rr[ia], Rf[ib]]); grp = [Pr[i] for i in ia] + [Pf[i] for i in ib]
+            X = np.column_stack([np.ones(len(y)), sc - sc.mean(), repv - repv.mean()])
+            beta, D, G = cluster_boot(y.astype(float), X, grp)
+            lo, hi, p = ci_p(D[:, 1]); lo2, hi2, p2 = ci_p(D[:, 2])
+            joint.append({"draw": d, "n_per_arm": int(len(ia)), "clusters_problems": G,
+                          "probe_beta": float(beta[1]), "probe_ci95": [lo, hi], "probe_p": p,
+                          "rep_beta": float(beta[2]), "rep_ci95": [lo2, hi2], "rep_p": p2,
+                          "probe_auc_oof": float(roc_auc_score(y, sc))})
+        pb = np.array([j["probe_beta"] for j in joint])
+        rep_auc = float(roc_auc_score(np.r_[np.ones(len(Rf)), np.zeros(len(Rr))], np.r_[Rf, Rr]))
+        cal = {"found": False}      # the robustness checks' (B2) caliper rule
+        tol = 0.5 * float(np.std(np.r_[Rr, Rf]) or 1.0)
+        for _ in range(8):
+            fs = np.argsort(Rf); fv = Rf[fs]; used = set(); pr_, pf_ = [], []
+            for i in range(len(Rr)):
+                j = int(np.searchsorted(fv, Rr[i])); best, bd = None, 1e18
+                for k in range(max(0, j - 12), min(len(fs), j + 12)):
+                    if fs[k] in used: continue
+                    dd = abs(fv[k] - Rr[i])
+                    if dd < bd: best, bd = fs[k], dd
+                if best is not None and bd <= tol:
+                    used.add(best); pr_.append(i); pf_.append(int(best))
+            if len(pr_) >= 100:
+                _, pbal = mannwhitneyu(Rr[pr_], Rf[pf_], alternative="two-sided")
+                if pbal > 0.2:
+                    _, _, y, sc = oof(Xr[pr_], Xf[pf_], np.arange(len(pr_)), np.arange(len(pf_)) + 10**7, SEED)
+                    cal = {"found": True, "pairs": len(pr_), "balance_p": float(pbal), "caliper": float(tol),
+                           "probe_auc_oof": float(roc_auc_score(y, sc))}
+                    break
+            tol *= 0.6
+        s = {"position": "marker+0", "layer": L, "n_rev": len(ir2), "n_fil": len(if2),
+             "no_repetition_rev": len(ir) - len(ir2), "no_repetition_fil": len(if_) - len(if2),
+             "repetition_auc_filler_vs_revision": rep_auc,
+             "probe_beta_median_over_draws": float(np.median(pb)),
+             "probe_beta_range_over_draws": [float(pb.min()), float(pb.max())],
+             "draw0": joint[0], "caliper_matched": cal}
+        put("rep0", "joint", s, joint)
+        j0 = joint[0]
+        print(f"\n  rep0 (marker+0, n {len(ir2)}/{len(if2)}): probe {j0['probe_beta']:+.3f} "
+              f"[{j0['probe_ci95'][0]:+.3f}, {j0['probe_ci95'][1]:+.3f}] p={j0['probe_p']:.3g} | repetition "
+              f"{j0['rep_beta']:+.3f} p={j0['rep_p']:.3g} | {j0['clusters_problems']} problems | over draws "
+              f"{pb.min():+.3f}..{pb.max():+.3f}")
+        print(f"       repetition AUC {rep_auc:.3f}; caliper-matched: {cal}  [{time.time()-t0:.0f}s]", flush=True)
+
+    # ---- nomidword: tables without mid-word markers (ARR plan 4) ---------------
+    for pn in ("marker+0", "marker-1"):
+        if "nomidword" not in PARTS or have("nomidword", pn): continue
+        ir = [e for e in R_ if ok_at(e, pn) and e.get("word_boundary", True)]
+        if_ = [e for e in F_ if ok_at(e, pn) and e.get("word_boundary", True)]
+        n_mid = (sum(1 for e in R_ if ok_at(e, pn) and not e.get("word_boundary", True)),
+                 sum(1 for e in F_ if ok_at(e, pn) and not e.get("word_boundary", True)))
+        t0 = time.time(); dr, *_ = run_probe(ir, if_, pn); s = summarize(dr)
+        ref = RES.get("table", {}).get(pn)
+        s.update({"n_rev": len(ir), "n_fil": len(if_), "midword_removed_rev": n_mid[0], "midword_removed_fil": n_mid[1],
+                  "table_point": ({k: ref[k] for k in ("matched", "null", "residual")} if ref else None)})
+        if ref:
+            s["unchanged_at_3_decimals"] = all(round(s[k], 3) == round(ref[k], 3) for k in ("matched", "null", "residual"))
+        put("nomidword", pn, s, dr)
+        print(f"\n  nomidword {pn}: removed {n_mid[0]} revision / {n_mid[1]} filler mid-word events; {fmt(s)}"
+              + (f"\n     table: matched {ref['matched']:.4f} null {ref['null']:.4f} residual {ref['residual']:+.4f}"
+                 f"  -> unchanged at 3 decimals: {s['unchanged_at_3_decimals']}" if ref else "")
+              + f"  [{time.time()-t0:.0f}s]", flush=True)
+    # =====================================================================
+    # EXPLORATORY 2026-11-27: lead (timing), transfer, geometry
+    # =====================================================================
+    # ---- lead: residual at offsets -25..0, one fixed set of events ---------------
+    if "lead" in PARTS and any(not have("lead", k) for k in EXPECT["lead"]):
+        names = [f"marker{o:+d}" if o else "marker+0" for o in LEAD_OFFSETS]
+        lr = [e for e in R_ if all(ok_at(e, n) for n in names)]; lf = [e for e in F_ if all(ok_at(e, n) for n in names)]
+        if not have("lead", "profile"):
+            prof = []; t0 = time.time()
+            for o, n in zip(LEAD_OFFSETS, names):
+                dr, *_ = run_probe(lr, lf, n, N_DRAWS_LEAD); s = summarize(dr); s["offset"] = o; prof.append(s)
+            put("lead", "profile", {"n_rev": len(lr), "n_fil": len(lf), "n_draws": N_DRAWS_LEAD, "profile": prof,
+                                    "excluded_rev": len(R_) - len(lr), "excluded_fil": len(F_) - len(lf)})
+            print(f"\n  lead (EXPLORATORY): same {len(lr)}/{len(lf)} events at every offset "
+                  f"({len(R_) - len(lr)}/{len(F_) - len(lf)} without the full range)  [{time.time()-t0:.0f}s]")
+            print("     " + "  ".join(f"{p['offset']}:{p['residual']:+.3f}" for p in prof), flush=True)
+        if not have("lead", "bootstrap"):
+            out = {}
+            for o in LEAD_BOOT_OFFSETS:
+                n = f"marker{o:+d}"; t0 = time.time()
+                _, Xr, Xf, gr, gf = run_probe(lr, lf, n, 1)
+                BI = boot_indices(len(Xr), len(Xf), N_BOOT_LEAD)
+                bs = Parallel(n_jobs=N_JOBS)(delayed(_one_boot)(Xr, Xf, gr, gf, b, *BI[b]) for b in range(N_BOOT_LEAD))
+                mb = np.array([x[1] for x in bs]); nb = np.array([x[2] for x in bs]); r = mb - nb
+                out[n] = {"residual_ci": [float(np.percentile(r, 2.5)), float(np.percentile(r, 97.5))],
+                          "matched_ci": [float(np.percentile(mb, 2.5)), float(np.percentile(mb, 97.5))], "n_boot": N_BOOT_LEAD}
+                print(f"     {n}: residual 95% CI [{out[n]['residual_ci'][0]:+.3f}, {out[n]['residual_ci'][1]:+.3f}]"
+                      f"  (B = {N_BOOT_LEAD})  [{time.time()-t0:.0f}s]", flush=True)
+            put("lead", "bootstrap", out)
+
+    # ---- transfer: train on one group of problems, test on another ----------------
+    def _transfer_draw(XAr, XAf, XBr, XBf, d):
+        seed = SEED + 10_000 + d; rng = np.random.RandomState(seed)
+        def bal(Xp, Xn):
+            n = min(len(Xp), len(Xn)); ip = rng.choice(len(Xp), n, False); i_n = rng.choice(len(Xn), n, False)
+            return np.nan_to_num(np.vstack([Xp[ip], Xn[i_n]]).astype(np.float32)), np.array([1]*n + [0]*n)
+        XA, yA = bal(XAr, XAf); XB, yB = bal(XBr, XBf)
+        pipe = make_pipe(len(yA), seed, XA.shape[1]); pipe.fit(XA, yA)
+        acc = float((pipe.predict(XB) == yB).mean())
+        pa = rng.permutation(len(XAf)); pb = rng.permutation(len(XBf)); ha, hb = len(pa) // 2, len(pb) // 2
+        XA0, yA0 = bal(XAf[pa[:ha]], XAf[pa[ha:2*ha]]); XB0, yB0 = bal(XBf[pb[:hb]], XBf[pb[hb:2*hb]])
+        p0 = make_pipe(len(yA0), seed, XA0.shape[1]); p0.fit(XA0, yA0)
+        return acc, float((p0.predict(XB0) == yB0).mean())
+    if "transfer" in PARTS and any(not have("transfer", k) for k in EXPECT["transfer"]):
+        meta = {}
+        for e in R_ + F_:
+            if e["pid"] not in meta:
+                tr = trace(model, e["pid"]) or {}
+                meta[e["pid"]] = (tr.get("difficulty"), tr.get("subject"))
+        subs = sorted({v[1] for v in meta.values() if v[1]}); sh = subs[:]; random.Random(EXPL_SEED).shuffle(sh)
+        halfS = {"A": set(sh[:len(sh) // 2]), "B": set(sh[len(sh) // 2:])}
+        splits = {"difficulty": (lambda e: meta[e["pid"]][0] == "medium", lambda e: meta[e["pid"]][0] == "hard",
+                                 "medium", "hard"),
+                  "subject": (lambda e: meta[e["pid"]][1] in halfS["A"], lambda e: meta[e["pid"]][1] in halfS["B"],
+                              "subjects A", "subjects B")}
+        pn = "marker+0"
+        for name, (inA, inB, la, lb) in splits.items():
+            if have("transfer", name): continue
+            t0 = time.time()
+            G = {g: ([e for e in R_ if f(e) and ok_at(e, pn)], [e for e in F_ if f(e) and ok_at(e, pn)])
+                 for g, f in (("A", inA), ("B", inB))}
+            res = {"groups": {"A": la, "B": lb}, "n": {g: [len(v[0]), len(v[1])] for g, v in G.items()}}
+            if name == "subject": res["subject_halves"] = {k: sorted(v) for k, v in halfS.items()}
+            if min(len(x) for v in G.values() for x in v) < 20:
+                res["skipped"] = "fewer than 20 events in an arm of a group"; put("transfer", name, res)
+                print(f"\n  transfer {name}: skipped ({res['n']})"); continue
+            X = {g: (feats(v[0], pn), feats(v[1], pn)) for g, v in G.items()}
+            for a_, b_ in (("A", "B"), ("B", "A")):
+                dr = Parallel(n_jobs=N_JOBS)(delayed(_transfer_draw)(*X[a_], *X[b_], d) for d in range(N_DRAWS_TRANSFER))
+                within = summarize(paired_draws(*X[b_], np.arange(len(X[b_][0])), np.arange(len(X[b_][1])) + 10**7,
+                                                N_DRAWS_GEOM))
+                s = summarize(dr)
+                res[f"train_{a_}_test_{b_}"] = {"transfer": s["matched"], "null": s["null"], "residual": s["residual"],
+                                                "residual_draw_range95": s["residual_draw_range95"],
+                                                "within_test_group_matched": within["matched"],
+                                                "within_test_group_residual": within["residual"], "n_draws": N_DRAWS_TRANSFER}
+                r = res[f"train_{a_}_test_{b_}"]
+                print(f"\n  transfer {name}: train {res['groups'][a_]} -> test {res['groups'][b_]}: accuracy {r['transfer']:.4f}"
+                      f"  null {r['null']:.4f}  residual {r['residual']:+.4f}  (within {res['groups'][b_]}: matched "
+                      f"{r['within_test_group_matched']:.4f}, residual {r['within_test_group_residual']:+.4f})", flush=True)
+            res["seconds"] = round(time.time() - t0); put("transfer", name, res, None)
+
+    # ---- geometry: fewer components, one direction, direction stability ------------
+    def _cv_k(Xp, Xn, gp, gn, seed, k, mean_dir=False):
+        n = min(len(Xp), len(Xn))
+        if n < 20: return 0.5
+        rng = np.random.RandomState(seed)
+        ip = rng.choice(len(Xp), n, False); i_n = rng.choice(len(Xn), n, False)
+        X = np.nan_to_num(np.vstack([Xp[ip], Xn[i_n]]).astype(np.float32)); y = np.array([1]*n + [0]*n)
+        g = np.concatenate([gp[ip], gn[i_n]]); accs = []
+        for tr_, te_ in StratifiedGroupKFold(5, shuffle=True, random_state=seed).split(X, y, groups=g):
+            if mean_dir:
+                sc = StandardScaler().fit(X[tr_]); A, B = sc.transform(X[tr_]), sc.transform(X[te_])
+                w = A[y[tr_] == 1].mean(0) - A[y[tr_] == 0].mean(0); w /= (np.linalg.norm(w) or 1.0)
+                clf = LogisticRegression(max_iter=MAX_ITER, random_state=seed).fit((A @ w)[:, None], y[tr_])
+                accs.append(float((clf.predict((B @ w)[:, None]) == y[te_]).mean()))
+            else:
+                pipe = Pipeline([("sc", StandardScaler()),
+                                 ("pca", PCA(n_components=min(k, len(tr_) - 1, X.shape[1]), random_state=seed)),
+                                 ("clf", LogisticRegression(max_iter=MAX_ITER, random_state=seed))])
+                pipe.fit(X[tr_], y[tr_]); accs.append(float((pipe.predict(X[te_]) == y[te_]).mean()))
+        return float(np.mean(accs))
+    def _geom_draw(Xr, Xf, gr, gf, d, k, mean_dir):
+        seed = SEED + 10_000 + d; rng = np.random.RandomState(seed)
+        n = min(len(Xr), len(Xf)); ir = rng.choice(len(Xr), n, False); iff = rng.choice(len(Xf), n, False)
+        m = _cv_k(Xr[ir], Xf[iff], gr[ir], gf[iff], seed, k, mean_dir)
+        p = np.random.RandomState(seed).permutation(n); h = n // 2
+        Xf_d, gf_d = Xf[iff], gf[iff]
+        return m, _cv_k(Xf_d[p[:h]], Xf_d[p[h:2*h]], gf_d[p[:h]], gf_d[p[h:2*h]], seed, k, mean_dir)
+    if "geometry" in PARTS and any(not have("geometry", k) for k in EXPECT["geometry"]):
+        pn = "marker+0"
+        gr_ = [e for e in R_ if ok_at(e, pn)]; gf_ = [e for e in F_ if ok_at(e, pn)]
+        Xr, Xf = feats(gr_, pn), feats(gf_, pn)
+        g_r = np.array([gid[id(e)] for e in gr_]); g_f = np.array([gid[id(e)] for e in gf_])
+        if not have("geometry", "pca_k"):
+            out = {}; t0 = time.time()
+            for k in PCA_KS:
+                out[str(k)] = summarize(Parallel(n_jobs=N_JOBS)(delayed(_geom_draw)(Xr, Xf, g_r, g_f, d, k, False)
+                                                                for d in range(N_DRAWS_GEOM)))
+            ref = RES.get("table", {}).get(pn)
+            put("geometry", "pca_k", {"by_k": out, "pca50_table": ({k: ref[k] for k in ("matched", "null", "residual")}
+                                                                    if ref else None), "n": [len(gr_), len(gf_)]})
+            print(f"\n  geometry (EXPLORATORY), {pn}, residual by number of PCA components ({N_DRAWS_GEOM} draws): "
+                  + "  ".join(f"k={k}:{out[str(k)]['residual']:+.3f}" for k in PCA_KS)
+                  + (f"  | PCA-50 (table) {ref['residual']:+.3f}" if ref else "") + f"  [{time.time()-t0:.0f}s]", flush=True)
+        if not have("geometry", "mean_difference"):
+            s = summarize(Parallel(n_jobs=N_JOBS)(delayed(_geom_draw)(Xr, Xf, g_r, g_f, d, 0, True)
+                                                  for d in range(N_DRAWS_GEOM)))
+            put("geometry", "mean_difference", s)
+            print(f"  geometry: one direction (difference of class means, fit in each fold): {fmt(s)}", flush=True)
+        if not have("geometry", "direction_stability"):
+            pids = sorted({e["pid"] for e in gr_ + gf_}); cos, cos0 = [], []
+            Z = StandardScaler().fit(np.vstack([Xr, Xf]))
+            Zr, Zf = Z.transform(Xr), Z.transform(Xf)
+            def unit(v): return v / (np.linalg.norm(v) or 1.0)
+            for sp in range(N_DRAWS_GEOM):
+                sh = pids[:]; random.Random(EXPL_SEED + sp).shuffle(sh); A_ = set(sh[:len(sh) // 2])
+                ra = np.array([e["pid"] in A_ for e in gr_]); fa = np.array([e["pid"] in A_ for e in gf_])
+                if min(ra.sum(), (~ra).sum(), fa.sum(), (~fa).sum()) < 4: continue
+                wa = unit(Zr[ra].mean(0) - Zf[fa].mean(0)); wb = unit(Zr[~ra].mean(0) - Zf[~fa].mean(0))
+                cos.append(float(wa @ wb))
+                # null: filler-vs-filler direction in each half (a random split of each half's fillers)
+                rng = np.random.RandomState(EXPL_SEED + sp)
+                def fdir(mask):
+                    idx = np.where(mask)[0]; rng.shuffle(idx); h = len(idx) // 2
+                    return unit(Zf[idx[:h]].mean(0) - Zf[idx[h:2*h]].mean(0))
+                cos0.append(abs(float(fdir(fa) @ fdir(~fa))))   # sign of a filler-filler direction is arbitrary
+            s = {"cosine_mean": float(np.mean(cos)), "cosine_range": [float(np.min(cos)), float(np.max(cos))],
+                 "null_abs_cosine_mean": float(np.mean(cos0)), "null_abs_cosine_range": [float(np.min(cos0)), float(np.max(cos0))],
+                 "n_splits": len(cos)}
+            put("geometry", "direction_stability", s)
+            print(f"  geometry: mean-difference direction, cosine between problem halves {s['cosine_mean']:.3f} "
+                  f"(range {s['cosine_range'][0]:.3f}..{s['cosine_range'][1]:.3f}); filler-only null |cosine| "
+                  f"{s['null_abs_cosine_mean']:.3f} (range {s['null_abs_cosine_range'][0]:.3f}..{s['null_abs_cosine_range'][1]:.3f})", flush=True)
+    # ---- state (EXPLORATORY 2026-11-28): probe vs tokens remaining ----------------
+    if "state" in PARTS and any(not have("state", k) for k in EXPECT["state"]):
+        from sklearn.metrics import roc_auc_score
+        from scipy.stats import mannwhitneyu, spearmanr
+        names = [f"marker{o:+d}" if o else "marker+0" for o in LEAD_OFFSETS]
+        sr = [e for e in R_ if all(ok_at(e, n) for n in names)]; sf = [e for e in F_ if all(ok_at(e, n) for n in names)]
+        def tok_left(e):
+            src = source_row(e["arm"], model, e["pid"], e["row"]); tr = trace(model, e["pid"])
+            if src is None or tr is None or src.get("char_start") is None: return None
+            return len(tok(extractor_text(tr)[int(src["char_start"]):], add_special_tokens=False)["input_ids"])
+        t0 = time.time()
+        lr_ = [tok_left(e) for e in sr]; lf_ = [tok_left(e) for e in sf]
+        sr2 = [e for e, v in zip(sr, lr_) if v is not None]; sf2 = [e for e, v in zip(sf, lf_) if v is not None]
+        Tr = np.log1p(np.array([v for v in lr_ if v is not None], float)); Tf = np.log1p(np.array([v for v in lf_ if v is not None], float))
+        Pr = [e["pid"] for e in sr2]; Pf = [e["pid"] for e in sf2]
+        print(f"\n  state (EXPLORATORY): {len(sr2)}/{len(sf2)} events (no tokens-remaining value: "
+              f"{len(sr) - len(sr2)}/{len(sf) - len(sf2)});  median tokens remaining revision "
+              f"{np.median(np.expm1(Tr)):.0f}, filler {np.median(np.expm1(Tf)):.0f}  [{time.time()-t0:.0f}s]", flush=True)
+        def oof_s(XA, XB, gA, gB, seed):
+            n = min(len(XA), len(XB)); rng = np.random.RandomState(seed)
+            ia = rng.choice(len(XA), n, False); ib = rng.choice(len(XB), n, False)
+            X = np.nan_to_num(np.vstack([XA[ia], XB[ib]]).astype(np.float32))
+            y = np.array([1]*n + [0]*n); g = np.concatenate([gA[ia], gB[ib]])
+            sc = np.full(len(y), np.nan); pipe = make_pipe(len(y), seed, X.shape[1])
+            for tr_, te_ in StratifiedGroupKFold(5, shuffle=True, random_state=seed).split(X, y, groups=g):
+                pipe.fit(X[tr_], y[tr_]); sc[te_] = pipe.predict_proba(X[te_])[:, 1]
+            return ia, ib, y, sc
+        def ls_fit(Y, X):
+            b, *_ = np.linalg.lstsq(X, Y, rcond=None); return b
+        def groups_idx(groups):
+            gi = defaultdict(list)
+            for i, g in enumerate(groups): gi[g].append(i)
+            return [np.array(v) for v in gi.values()]
+        def cboot(Y, X, groups, nb=N_BOOT_JOINT, seed=8080):
+            beta = ls_fit(Y, X); rng = np.random.RandomState(seed); arrs = groups_idx(groups); G = len(arrs)
+            D = np.empty((nb, X.shape[1]))
+            for k in range(nb):
+                idx = np.concatenate([arrs[j] for j in rng.randint(0, G, G)]); D[k] = ls_fit(Y[idx], X[idx])
+            return beta, D, G
+        def ci_p(col):
+            lo, hi = np.percentile(col, [2.5, 97.5]); p = 2 * min((col <= 0).mean(), (col >= 0).mean())
+            return float(lo), float(hi), float(min(1.0, max(p, 1.0 / len(col))))
+        def rho_ci(a, b, groups, nb=N_BOOT_JOINT, seed=8080):
+            r0 = float(spearmanr(a, b).correlation); rng = np.random.RandomState(seed); arrs = groups_idx(groups); bs = []
+            for _ in range(nb):
+                idx = np.concatenate([arrs[j] for j in rng.randint(0, len(arrs), len(arrs))])
+                if len(set(a[idx])) > 1: bs.append(spearmanr(a[idx], b[idx]).correlation)
+            return r0, [float(np.nanpercentile(bs, 2.5)), float(np.nanpercentile(bs, 97.5))]
+        tl_auc = float(roc_auc_score(np.r_[np.ones(len(Tr)), np.zeros(len(Tf))], np.r_[Tr, Tf]))
+        for pn in ("marker-25", "marker+0"):
+            if have("state", pn): continue
+            t0 = time.time(); Xr, Xf = feats(sr2, pn), feats(sf2, pn); joint = []
+            for d in range(N_DRAWS_JOINT):
+                seed = SEED + 10_000 + d
+                ia, ib, y, sc = oof_s(Xr, Xf, np.arange(len(Xr)), np.arange(len(Xf)) + 10**7, seed)
+                tv = np.concatenate([Tr[ia], Tf[ib]]); grp = [Pr[i] for i in ia] + [Pf[i] for i in ib]
+                Xj = np.column_stack([np.ones(len(y)), sc - sc.mean(), tv - tv.mean()])
+                beta, D, G = cboot(y.astype(float), Xj, grp); lo, hi, pv = ci_p(D[:, 1]); lo2, hi2, p2 = ci_p(D[:, 2])
+                b_only = ls_fit(y.astype(float), Xj[:, :2])
+                rec = {"draw": d, "n_per_arm": int(len(ia)), "clusters_problems": G,
+                       "probe_beta": float(beta[1]), "probe_ci95": [lo, hi], "probe_p": pv,
+                       "tokens_beta": float(beta[2]), "tokens_ci95": [lo2, hi2], "tokens_p": p2,
+                       "probe_beta_without_covariate": float(b_only[1]), "probe_auc_oof": float(roc_auc_score(y, sc))}
+                if d == 0:
+                    rv = y == 1
+                    rec["spearman_revision"] = rho_ci(sc[rv], tv[rv], [g for g, k in zip(grp, rv) if k])
+                    rec["spearman_filler"] = rho_ci(sc[~rv], tv[~rv], [g for g, k in zip(grp, ~rv) if k])
+                joint.append(rec)
+            cal = {"found": False}; tol = 0.5 * float(np.std(np.r_[Tr, Tf]) or 1.0)
+            for _ in range(8):
+                fs = np.argsort(Tf); fv = Tf[fs]; used = set(); pr_, pf_ = [], []
+                for i in range(len(Tr)):
+                    j = int(np.searchsorted(fv, Tr[i])); best, bd = None, 1e18
+                    for k in range(max(0, j - 12), min(len(fs), j + 12)):
+                        if fs[k] in used: continue
+                        dd = abs(fv[k] - Tr[i])
+                        if dd < bd: best, bd = fs[k], dd
+                    if best is not None and bd <= tol:
+                        used.add(best); pr_.append(i); pf_.append(int(best))
+                if len(pr_) >= 100:
+                    _, pbal = mannwhitneyu(Tr[pr_], Tf[pf_], alternative="two-sided")
+                    if pbal > 0.2:
+                        _, _, y, sc = oof_s(Xr[pr_], Xf[pf_], np.arange(len(pr_)), np.arange(len(pf_)) + 10**7, SEED)
+                        cal = {"found": True, "pairs": len(pr_), "balance_p": float(pbal), "caliper": float(tol),
+                               "probe_auc_oof": float(roc_auc_score(y, sc))}
+                        break
+                tol *= 0.6
+            pb = np.array([j["probe_beta"] for j in joint]); j0 = joint[0]
+            s = {"position": pn, "layer": L, "n_rev": len(sr2), "n_fil": len(sf2),
+                 "tokens_remaining_auc_revision_vs_filler": tl_auc,
+                 "probe_beta_median_over_draws": float(np.median(pb)), "probe_beta_range_over_draws": [float(pb.min()), float(pb.max())],
+                 "draw0": j0, "caliper_matched_on_tokens_remaining": cal}
+            put("state", pn, s, joint)
+            print(f"  state {pn}: probe {j0['probe_beta']:+.3f} [{j0['probe_ci95'][0]:+.3f}, {j0['probe_ci95'][1]:+.3f}]"
+                  f" (without the covariate {j0['probe_beta_without_covariate']:+.3f}) | log tokens remaining "
+                  f"{j0['tokens_beta']:+.3f} [{j0['tokens_ci95'][0]:+.3f}, {j0['tokens_ci95'][1]:+.3f}] | over draws "
+                  f"{pb.min():+.3f}..{pb.max():+.3f}")
+            print(f"       tokens-remaining AUC {tl_auc:.3f}; Spearman(score, tokens remaining): revision "
+                  f"{j0['spearman_revision'][0]:+.3f} {[round(x, 3) for x in j0['spearman_revision'][1]]}, filler "
+                  f"{j0['spearman_filler'][0]:+.3f} {[round(x, 3) for x in j0['spearman_filler'][1]]}; matched on tokens "
+                  f"remaining: {cal}  [{time.time()-t0:.0f}s]", flush=True)
     C = None; E = R_ = F_ = None; gc.collect()
 
 print(f"\nResults: {OUTDIR}/<model>.json  (per-draw values in <model>_draws.json, per-event surface data in <model>_events.json)")

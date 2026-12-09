@@ -28,17 +28,13 @@
 #               they compare with the OLD windows (does the old centre vector
 #               appear anywhere in the new window?).
 #   "probe"     CPU, hours. Notebook 06 Part A then Part B on the new windows.
-#   "direction" CPU. Notebook 08 cell 1: the Llama-8B steering direction from
-#               the new windows (new file), compared with the published one.
-#               Then 09_necessity_rerun.py with LLAMA_DIRECTION = "reextract",
-#               STAGE = "steering", then "analyze".
 #   Then: analyses/probe_robustness_checks.py with ACTIVATIONS = "llama8b_reextract".
 #
 # DISK. Notebook 03 also stores control windows and norms; it prints its own
 # storage estimate before starting (Llama-8B: 32 layers x 61 tokens x 4096,
 # float16, per window, for revision AND control windows). Check Drive space.
 # =============================================================================
-STAGES = ["revision", "filler"]          # then ["verify"], ["probe"], ["direction"]
+STAGES = ["revision", "filler"]          # then ["verify"], ["probe"]
 
 import os, gc, json
 from pathlib import Path
@@ -1154,176 +1150,6 @@ if "verify" in STAGES:
     json.dump(report, open(DATA_ROOT / "hand_labeling_export" / "llama8b_reextract_verification.json", "w"),
               indent=1, default=str)
     print("\n  wrote hand_labeling_export/llama8b_reextract_verification.json")
-
-
-# #############################################################################
-# STAGE "direction" — notebook 08 cell 1 (steering direction), verbatim, on the
-# re-extracted Llama-8B windows. CPU. Writes a NEW file,
-# hand_labeling_export/steering_directions_llama8b_reextract.json; the
-# published steering_directions.json is untouched. Then compares the two.
-# The strength multiplier (CHOSEN_ALPHA_MULTIPLIER, Llama-8B 1.5) is NOT
-# re-chosen: 09 applies the published multiplier to the new direction's norm.
-# #############################################################################
-if "direction" in STAGES:
-    # ---- 08, cell 1 (verbatim except where marked) ----
-    # =============================================================================
-    # EXTRACT STEERING DIRECTIONS -- diff-of-means from existing saved activations
-    #
-    # direction = mean(revision_windows[center]) - mean(filler_windows[center])
-    #
-    # Uses revision_windows (activations/) and filler_windows (activations_filler/)
-    # -- the SAME classes as the probe's MATCHED contrast (revision-marker vs
-    # filler-marker, same lexical marker family) -- not the generic
-    # 'control_windows' field also present in activations/*.npz, which is a
-    # weaker, non-lexically-matched contrast. Staying consistent with the
-    # project's established lexical-confound-aware approach.
-    #
-    # Layer: does NOT depend on the probe's saved results JSON (path/existence
-    # unconfirmed, would be a fragile dependency). Instead uses a simple,
-    # self-contained heuristic grounded in the already-established finding that
-    # the accuracy plateau begins ~32-38% of network depth across all four
-    # models: picks a layer at 65% depth (comfortably inside the plateau, not
-    # near either edge). n_layers is read directly from the activation array
-    # shape, so this needs no external file at all.
-    #
-    # Output: steering_directions.json -- one entry per model with the direction
-    # (unit-normalized), the chosen layer, and the raw (pre-normalization) norm
-    # and mean per-position activation norm at that layer (both useful later for
-    # picking sensible alpha values relative to the activation scale).
-    # =============================================================================
-
-    from pathlib import Path
-    import json
-    import numpy as np
-
-    GDRIVE_BASE = DATA_ROOT
-    ACTIV_BASE = GDRIVE_BASE / NEW_REV   # CHANGED
-    FILLER_BASE = GDRIVE_BASE / NEW_FIL   # CHANGED
-    EXPORT_DIR = GDRIVE_BASE / "hand_labeling_export"
-    OUT_PATH = EXPORT_DIR / "steering_directions_llama8b_reextract.json"   # CHANGED: new file
-
-    MODELS = ["DeepSeek-R1-Distill-Llama-8B"]   # CHANGED: Llama-8B only
-    CENTER = 30                # same center-token convention used throughout this project
-    PLATEAU_DEPTH_FRACTION = 0.65  # heuristic: comfortably inside the ~32-38%-onset plateau
-
-
-    def peek_n_layers(base_dir, model, key):
-        """Reads just ONE file's shape to determine n_layers, without loading
-        everything. Needed before we know which layer to slice down to."""
-        model_dir = base_dir / model
-        if not model_dir.exists():
-            return None
-        for f in sorted(model_dir.glob("*.npz")):
-            with np.load(f) as z:
-                if key in z:
-                    return z[key].shape[1]
-        return None
-
-
-    def load_sliced_windows(base_dir, model, key, layer, center):
-        """Loads each file's array, immediately slices down to [:, layer, center, :],
-        and discards the full array before moving to the next file. Peak memory is
-        one file's full array at a time (transient), not every file's full array
-        held simultaneously -- the previous version's np.concatenate(arrays) after
-        the loop kept everything in memory at once, which is what blew up on
-        Qwen-14B (48 layers x 5120 hidden dim -- ~51GB combined across both
-        revision and filler arrays, held simultaneously, well past typical Colab
-        RAM). This version only ever holds the small (n_events_in_file, hidden_dim)
-        slices, which are orders of magnitude smaller."""
-        slices = []
-        model_dir = base_dir / model
-        if not model_dir.exists():
-            return None
-        for f in sorted(model_dir.glob("*.npz")):
-            with np.load(f) as z:
-                if key not in z:
-                    continue
-                arr = z[key]                       # full array for this file, transient
-                sliced = arr[:, layer, center, :].astype(np.float32).copy()
-                slices.append(sliced)
-                del arr                            # explicit, though scope-exit would do this anyway
-        if not slices:
-            return None
-        return np.concatenate(slices, axis=0)      # concatenating small slices is cheap
-
-
-    def extract_direction_for_model(model):
-        n_layers = peek_n_layers(ACTIV_BASE, model, "revision_windows")
-        if n_layers is None:
-            print(f"  {model}: no revision_windows files found -- skipping")
-            return None
-
-        layer = int(round(PLATEAU_DEPTH_FRACTION * (n_layers - 1)))
-        layer = max(0, min(layer, n_layers - 1))
-
-        rev_vecs = load_sliced_windows(ACTIV_BASE, model, "revision_windows", layer, CENTER)
-        fil_vecs = load_sliced_windows(FILLER_BASE, model, "filler_windows", layer, CENTER)
-
-        if rev_vecs is None or fil_vecs is None:
-            print(f"  {model}: missing revision_windows or filler_windows -- skipping")
-            return None
-
-        rev_mean = rev_vecs.mean(axis=0)
-        fil_mean = fil_vecs.mean(axis=0)
-        raw_direction = rev_mean - fil_mean
-        raw_norm = float(np.linalg.norm(raw_direction))
-
-        if raw_norm == 0:
-            print(f"  {model}: degenerate zero-norm direction at layer {layer} -- skipping")
-            return None
-
-        unit_direction = raw_direction / raw_norm
-
-        # mean activation norm at this layer/position -- reference scale for alpha calibration
-        all_vecs = np.concatenate([rev_vecs, fil_vecs], axis=0)
-        mean_activation_norm = float(np.linalg.norm(all_vecs, axis=1).mean())
-
-        return {
-            "model": model,
-            "n_layers": n_layers,
-            "layer": layer,
-            "layer_fraction": layer / (n_layers - 1),
-            "n_revision_events": int(rev_vecs.shape[0]),
-            "n_filler_events": int(fil_vecs.shape[0]),
-            "raw_direction_norm": raw_norm,
-            "mean_activation_norm_at_layer": mean_activation_norm,
-            "unit_direction": unit_direction.tolist(),
-        }
-
-
-    def main():
-        results = {}
-        for model in MODELS:
-            print(f"\n{model}")
-            r = extract_direction_for_model(model)
-            if r is not None:
-                results[model] = r
-                print(f"  layer={r['layer']}/{r['n_layers']} ({r['layer_fraction']:.0%} depth)  "
-                      f"n_revision={r['n_revision_events']}  n_filler={r['n_filler_events']}")
-                print(f"  raw direction norm={r['raw_direction_norm']:.3f}  "
-                      f"mean activation norm at this layer={r['mean_activation_norm_at_layer']:.3f}")
-                print(f"  (ratio: direction is {r['raw_direction_norm']/r['mean_activation_norm_at_layer']:.1%} "
-                      f"of typical activation magnitude at this layer -- a sanity check, not itself alpha)")
-
-        with open(OUT_PATH, "w") as f:
-            json.dump(results, f)
-        print(f"\nWrote {len(results)} model directions to {OUT_PATH}")
-
-
-    main()   # CHANGED: called directly (was under if __name__ == "__main__")
-    import numpy as np
-    _old = json.load(open(DATA_ROOT / "hand_labeling_export" / "steering_directions.json"))
-    _old = _old.get("models", _old)
-    _new = json.load(open(DATA_ROOT / "hand_labeling_export" / "steering_directions_llama8b_reextract.json"))
-    o, n = _old[LLAMA], _new[LLAMA]
-    uo, un = np.array(o["unit_direction"]), np.array(n["unit_direction"])
-    print(f"\n  Llama-8B steering direction, original vs re-extracted windows:")
-    print(f"    layer                {o.get('layer')}  vs  {n['layer']}")
-    print(f"    events (rev/fil)     {o.get('n_revision_events')}/{o.get('n_filler_events')}  vs  "
-          f"{n['n_revision_events']}/{n['n_filler_events']}")
-    print(f"    raw direction norm   {o['raw_direction_norm']:.4f}  vs  {n['raw_direction_norm']:.4f}"
-          f"   (alpha = 1.5 x this: {1.5*o['raw_direction_norm']:.3f} vs {1.5*n['raw_direction_norm']:.3f})")
-    print(f"    cosine(original unit direction, new unit direction) = {float(uo @ un):+.4f}")
 
 
 # #############################################################################
