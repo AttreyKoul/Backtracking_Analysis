@@ -1,0 +1,57 @@
+PASS	static: all code parses	
+PASS	static: no retired local/global code	
+PASS	static: no API keys	
+PASS	static: no personal paths	
+PASS	static: no necessity, steering or divergence code	
+PASS	01 generate traces [DeepSeek-R1-Distill-Llama-8B]	
+PASS	01 generate traces [DeepSeek-R1-Distill-Qwen-1.5B]	
+PASS	01 generate traces [DeepSeek-R1-Distill-Qwen-7B]	
+PASS	01 generate traces [DeepSeek-R1-Distill-Qwen-14B]	
+PASS	01 generate traces [Llama-3.1-8B-Instruct]	
+PASS	02 detect + verify revisions [DeepSeek-R1-Distill-Llama-8B]	
+PASS	02 detect + verify revisions [DeepSeek-R1-Distill-Qwen-1.5B]	
+PASS	02 detect + verify revisions [DeepSeek-R1-Distill-Qwen-7B]	
+PASS	02 detect + verify revisions [DeepSeek-R1-Distill-Qwen-14B]	
+PASS	02 detect + verify revisions [Llama-3.1-8B-Instruct]	
+PASS	03 revision activations [DeepSeek-R1-Distill-Llama-8B]	
+PASS	03 revision activations [DeepSeek-R1-Distill-Qwen-1.5B]	
+PASS	03 revision activations [DeepSeek-R1-Distill-Qwen-7B]	
+PASS	03 revision activations [DeepSeek-R1-Distill-Qwen-14B]	
+PASS	03 baseline activations [Llama-3.1-8B-Instruct]	
+PASS	04 recover + confirm fillers	
+PASS	05 filler activations [DeepSeek-R1-Distill-Llama-8B]	
+PASS	05 filler activations [DeepSeek-R1-Distill-Qwen-1.5B]	
+PASS	05 filler activations [DeepSeek-R1-Distill-Qwen-7B]	
+PASS	05 filler activations [DeepSeek-R1-Distill-Qwen-14B]	
+PASS	06 matched-marker probe (A+B)	
+PASS	analyses: probe robustness checks (1a-1d)	
+PASS	analyses: probe robustness checks (finished: re-run does nothing)	
+PASS	probe checks: nothing left after a full run	{}
+PASS	analyses: probe robustness checks (resume on a new runtime)	
+PASS	probe checks: resume on a new runtime completes 1d	[]
+PASS	analyses: Llama-8B window alignment diagnostic	
+PASS	11 re-extract Llama-8B [revision, filler]	
+PASS	11 re-extract Llama-8B [verify]	
+PASS	11 re-extract Llama-8B [probe]	
+PASS	11 re-extract Llama-8B [revision, filler] again (resume: nothing to do)	
+PASS	analyses: probe robustness checks on the Llama-8B re-extraction	
+PASS	analyses: probe surface form and marker-token table	
+PASS	probe EXPLORATORY part state is written at -25 and 0	['marker+0', 'marker-25']
+PASS	probe EXPLORATORY parts lead / transfer / geometry are written	{'lead': ['bootstrap', 'profile'], 'transfer': ['difficulty', 'subject'], 'geometry': ['direction_stability', 'mean_difference', 'pca_k']}
+PASS	RUN_probe_timing_transfer_geometry embeds the current probe script	
+PASS	RUN_probe_timing_transfer_geometry (all three parts done: skips)	
+PASS	RUN_probe_timing_transfer_geometry [MODE = results]	
+PASS	analyses: probe surface form and marker-token table (finished: re-run does nothing)	
+PASS	12 new datasets [pilot only]	
+PASS	12 second-pilot decision written once (Llama-8B)	['mmlu_pro_nonstem', 'folio']
+PASS	12 leaves the first pilot's decision file unchanged	
+PASS	12 new datasets [pilot, full, probe_rest]	
+PASS	12 writes every probe part (point, table, matched, rep0, heldout)	['bootstrap_marker+0.json', 'bootstrap_marker-1.json', 'heldout.json', 'matched.json', 'point.json', 'rep0.json', 'table.json']
+PASS	12 re-scores stored traces with the fixed parser, keeping the old values (B3)	{'model_answer': 'False', 'correct': True, 'model_answer_v1': 'UNKNOWN', 'parser_version': 2}
+PASS	12 new datasets again (everything skips)	
+PASS	12 new datasets [MODE = results]	
+PASS	RUN_probe_main embeds the current 12 and probe code	{'datasets': True, 'probe_math': True}
+PASS	RUN_probe_main (datasets skip; math skips)	
+PASS	RUN_probe_main [MODE = results]	
+PASS	10 GPT-4o validation [part 1: export]	
+PASS	10 GPT-4o validation [part 2: score]	
